@@ -1,6 +1,6 @@
 {
   "name": "@agent-workflow/mcp",
-  "version": "1.0.0",
+  "version": "2.1.0",
   "description": "Unified Streamable HTTP MCP server for pg, redis, and handoff",
   "type": "module",
   "scripts": {

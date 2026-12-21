@@ -12,6 +12,8 @@ const TASK_COLUMN_MIGRATIONS: Array<{ name: string; sql: string }> = [
   { name: "base_branch", sql: "ALTER TABLE tasks ADD COLUMN base_branch TEXT" },
   { name: "base_commit", sql: "ALTER TABLE tasks ADD COLUMN base_commit TEXT" },
   { name: "spec_json", sql: "ALTER TABLE tasks ADD COLUMN spec_json TEXT" },
+  { name: "detailed_spec_md", sql: "ALTER TABLE tasks ADD COLUMN detailed_spec_md TEXT" },
+  { name: "checklist_json", sql: "ALTER TABLE tasks ADD COLUMN checklist_json TEXT" },
   { name: "handoff_json", sql: "ALTER TABLE tasks ADD COLUMN handoff_json TEXT" },
   {
     name: "fix_attempts",

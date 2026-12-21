@@ -16,6 +16,7 @@ export const EVENT_TYPES = [
   "env_promoted",
   "deploy_recorded",
   "handoff_saved",
+  "checklist_updated",
   "note"
 ] as const;
 
@@ -75,6 +76,23 @@ export type Project = {
   updated_at: string;
 };
 
+export const CHECKLIST_STATUSES = [
+  "pending",
+  "in_progress",
+  "done",
+  "skipped"
+] as const;
+
+export type ChecklistStatus = (typeof CHECKLIST_STATUSES)[number];
+
+export type ChecklistItem = {
+  id: string;
+  title: string;
+  ac_ref?: string;
+  status: ChecklistStatus;
+  notes?: string;
+};
+
 export type SpecContract = {
   objective: string;
   affected_projects?: string[];
@@ -82,6 +100,7 @@ export type SpecContract = {
   acceptance_criteria?: string[];
   verify_commands?: string[];
   e2e_checks?: string[];
+  playwright_target?: string;
   deploy_order?: string[];
 };
 
@@ -115,6 +134,8 @@ export type Task = {
   base_branch: string | null;
   base_commit: string | null;
   spec_json: string | null;
+  detailed_spec_md: string | null;
+  checklist_json: string | null;
   handoff_json: string | null;
   fix_attempts: number;
   created_at: string;

@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { HandoffStore } from "./store.js";
 import {
   ACTIVITY_STATUSES,
+  CHECKLIST_STATUSES,
   DEPLOY_STATUSES,
   ENV_NAMES,
   EVENT_TYPES,
@@ -124,7 +125,10 @@ export function registerTools(server: McpServer, store: HandoffStore): void {
         slug: z.string().min(1),
         title: z.string().min(1),
         status: z.enum(TASK_STATUSES).optional(),
-        current_spec_ref: z.string().min(1).optional()
+        current_spec_ref: z.string().min(1).optional(),
+        target_branch: z.string().min(1).optional(),
+        base_branch: z.string().min(1).optional(),
+        base_commit: z.string().min(1).optional()
       }
     },
     async (input) => {
@@ -215,7 +219,7 @@ export function registerTools(server: McpServer, store: HandoffStore): void {
     {
       title: "Append Event",
       description:
-        "Append an append-only timeline event. Types: spec_confirmed, code_shipped, test_passed, test_blocked, env_promoted, note.",
+        "Append an append-only timeline event. Types: spec_confirmed, code_shipped, test_passed, test_blocked, env_promoted, deploy_recorded, handoff_saved, checklist_updated, note.",
       inputSchema: {
         workspace_slug: z.string().min(1),
         project_slug: z.string().min(1),
@@ -283,7 +287,7 @@ export function registerTools(server: McpServer, store: HandoffStore): void {
     "handoff_record_env",
     {
       title: "Record Env Promote",
-      description: "Sugar for env_promoted events (dev|staging|production).",
+      description: "Sugar for env_promoted events (local|dev|staging|production).",
       inputSchema: {
         workspace_slug: z.string().min(1),
         project_slug: z.string().min(1),
@@ -348,13 +352,62 @@ export function registerTools(server: McpServer, store: HandoffStore): void {
           acceptance_criteria: z.array(z.string().min(1)).optional(),
           verify_commands: z.array(z.string().min(1)).optional(),
           e2e_checks: z.array(z.string().min(1)).optional(),
+          playwright_target: z.string().min(1).optional(),
           deploy_order: z.array(z.string().min(1)).optional()
-        })
+        }),
+        detailed_spec_md: z.string().min(1).optional(),
+        checklist: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              title: z.string().min(1),
+              ac_ref: z.string().min(1).optional(),
+              status: z.enum(CHECKLIST_STATUSES),
+              notes: z.string().optional()
+            })
+          )
+          .optional()
       }
     },
     async (input) => {
       try {
         return jsonResult(store.confirmSpec(input));
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "handoff_update_checklist",
+    {
+      title: "Update Task Checklist & Spec Notes",
+      description:
+        "Stage 1/2: upsert checklist items (pending/in_progress/done/skipped) or append mid-session feedback notes to detailed_spec_md without overwriting the original spec.",
+      inputSchema: {
+        workspace_slug: z.string().min(1),
+        project_slug: z.string().min(1),
+        task_slug: z.string().min(1),
+        items: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              title: z.string().min(1).optional(),
+              ac_ref: z.string().min(1).optional(),
+              status: z.enum(CHECKLIST_STATUSES),
+              notes: z.string().optional()
+            })
+          )
+          .optional(),
+        replace: z.boolean().optional(),
+        detailed_spec_md: z.string().min(1).optional(),
+        append_spec_note: z.string().min(1).optional(),
+        summary: z.string().min(1).optional()
+      }
+    },
+    async (input) => {
+      try {
+        return jsonResult(store.updateChecklist(input));
       } catch (error) {
         return errorResult(error);
       }
@@ -392,7 +445,7 @@ export function registerTools(server: McpServer, store: HandoffStore): void {
     {
       title: "Save Handoff Snapshot",
       description:
-        "Stage 2 (/build): persist source-grounded final business logic, technical flow, key references, and workspace manifest info into SQLite.",
+        "Stage 1/2: persist source-grounded business logic, technical flow, key references, and workspace manifest info into SQLite.",
       inputSchema: {
         workspace_slug: z.string().min(1),
         project_slug: z.string().min(1),
@@ -629,6 +682,9 @@ export function registerTools(server: McpServer, store: HandoffStore): void {
                     branch: z.string().min(1),
                     subject: z.string().min(1),
                     ai_change: z.string().optional(),
+                    ai_pick_notes: z.string().optional(),
+                    depends_on: z.string().optional(),
+                    tests_run: z.string().optional(),
                     files_changed: z.array(z.string()).optional(),
                     committed_at: z.string().optional()
                   })

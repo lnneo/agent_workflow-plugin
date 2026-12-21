@@ -1,7 +1,13 @@
 import type { Express, Request, Response } from "express";
 import type { SqliteDatabase } from "./db.js";
 import type { HandoffStore } from "./store.js";
-import type { EventView, HandoffSnapshot, SpecContract, Task } from "./types.js";
+import type {
+  ChecklistItem,
+  EventView,
+  HandoffSnapshot,
+  SpecContract,
+  Task
+} from "./types.js";
 
 const ALLOWED_TABLES = new Set([
   "workspaces",
@@ -170,6 +176,7 @@ function buildTaskDetail(
   });
 
   const spec = safeJsonParse<SpecContract>(task.spec_json);
+  const checklist = safeJsonParse<ChecklistItem[]>(task.checklist_json) ?? [];
   const handoff = safeJsonParse<HandoffSnapshot>(task.handoff_json);
 
   return {
@@ -179,6 +186,8 @@ function buildTaskDetail(
     },
     task,
     spec,
+    detailed_spec_md: task.detailed_spec_md ?? null,
+    checklist,
     handoff,
     linked_projects: targetLinks,
     per_project_history: perProjectHistory,
@@ -640,6 +649,14 @@ const DASHBOARD_HTML = `<!doctype html>
       return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
     }
 
+    function escJs(s) {
+      return esc(JSON.stringify(String(s ?? "")));
+    }
+
+    function escRegExp(s) {
+      return String(s ?? "").replace(/[.*+?^{}()|[\\]\\\\$]/g, "\\\\$&");
+    }
+
     function formatTime(iso) {
       if (!iso) return "—";
       const d = new Date(iso);
@@ -743,7 +760,7 @@ const DASHBOARD_HTML = `<!doctype html>
         const commitCount = t.commits_count || 0;
         const commitText = commitCount === 1 ? '1 commit' : commitCount + ' commits';
 
-        return '<div class="task-item ' + active + '" onclick="selectTask(\\'' + esc(ws.workspace.slug) + '\\',\\'' + esc(t.slug) + '\\')">' +
+        return '<div class="task-item ' + active + '" onclick="selectTask(' + escJs(ws.workspace.slug) + ',' + escJs(t.slug) + ')">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;">' +
             '<span class="task-slug">' + esc(t.slug) + '</span>' +
             '<span class="badge ' + esc(t.status) + '">' + esc(t.status) + '</span>' +
@@ -834,9 +851,9 @@ const DASHBOARD_HTML = `<!doctype html>
 
       // Compute Stepper States
       const hasSpec = !!(spec && spec.objective);
-      const hasUnit = verifyEvents.some(v => (v.payload?.verify_type || "").includes("unit") || v.type === "test_passed") || !!h;
-      const hasE2E = verifyEvents.some(v => (v.payload?.verify_type || "").includes("playwright") || (v.payload?.verify_type || "").includes("e2e")) || (!!h && !!spec?.e2e_checks?.length);
-      const isShipped = t.status === "shipped_local" || t.status === "closed" || !!h;
+      const hasUnit = verifyEvents.some(v => v.type === "test_passed" && ["unit", "integration", "typecheck", "lint", "build"].includes(v.payload?.verify_type));
+      const hasE2E = verifyEvents.some(v => v.type === "test_passed" && ((v.payload?.verify_type || "").includes("playwright") || (v.payload?.verify_type || "").includes("e2e")));
+      const isShipped = t.status === "shipped_local" || t.status === "closed";
       const isDeployed = (d.per_project_history || []).some(ph => ["develop", "staging", "main"].some(env => ph.deploy_matrix?.[env]?.status === "success"));
 
       const s1Class = hasSpec ? "completed" : (t.status === "open" ? "current" : "pending");
@@ -948,6 +965,39 @@ const DASHBOARD_HTML = `<!doctype html>
       } else {
         specPaneHtml += '<div class="card"><div class="empty">Chưa có Spec nào được xác nhận cho task này (Chạy lệnh /spec để chốt spec).</div></div>';
       }
+
+      if (d.checklist?.length) {
+        const doneCount = d.checklist.filter(i => i.status === "done").length;
+        const statusIcon = (s) => s === "done" ? "✅" : s === "in_progress" ? "⏳" : s === "skipped" ? "⏭️" : "⬜";
+        specPaneHtml +=
+          '<div class="card">' +
+            '<h2><span>☑️ Execution Checklist</span><span class="badge tag">' + doneCount + ' / ' + d.checklist.length + ' done</span></h2>' +
+            '<div class="checklist">' +
+              d.checklist.map(item =>
+                '<div class="checklist-item" style="justify-content:space-between;gap:8px;">' +
+                  '<div>' +
+                    '<span style="margin-right:6px;">' + statusIcon(item.status) + '</span>' +
+                    '<code>' + esc(item.id) + '</code> ' +
+                    (item.ac_ref ? '<span class="badge tag" style="margin-right:6px;">' + esc(item.ac_ref) + '</span>' : '') +
+                    '<span>' + esc(item.title) + '</span>' +
+                    (item.notes ? '<div class="sub" style="margin-top:2px;">' + esc(item.notes) + '</div>' : '') +
+                  '</div>' +
+                  '<span class="badge ' + (item.status === "done" ? "closed" : item.status === "in_progress" ? "in_progress" : "") + '">' + esc(item.status) + '</span>' +
+                '</div>'
+              ).join("") +
+            '</div>' +
+          '</div>';
+      }
+
+      if (d.detailed_spec_md) {
+        specPaneHtml +=
+          '<div class="card">' +
+            '<details>' +
+              '<summary style="cursor:pointer;font-weight:600;font-size:14px;">📄 Detailed Spec & Feedback Notes (Markdown)</summary>' +
+              '<pre style="margin-top:12px;white-space:pre-wrap;word-break:break-word;background:var(--panel-2);padding:12px;border-radius:6px;border:1px solid var(--border);font-size:12px;line-height:1.5;">' + esc(d.detailed_spec_md) + '</pre>' +
+            '</details>' +
+          '</div>';
+      }
       specPaneHtml += '</div>';
 
       // Pane 2: Build & Verification & Handoff
@@ -965,7 +1015,7 @@ const DASHBOARD_HTML = `<!doctype html>
                   '<td><span class="badge ' + (isPass ? "closed" : "blocked") + '">' + (isPass ? '✓ PASS' : '✕ BLOCKED') + '</span></td>' +
                   '<td><code>' + esc(p.verify_type || "test") + '</code></td>' +
                   '<td>' + esc(v.summary) + '</td>' +
-                  '<td><button onclick="openDrawer(\\'Verification Payload\\', \\'' + esc(v.summary) + '\\', ' + esc(JSON.stringify(p)) + ')">Chi tiết</button></td>' +
+                  '<td><button onclick="openDrawer(' + escJs('Verification Payload') + ', ' + escJs(v.summary) + ', ' + esc(JSON.stringify(p)) + ')">Chi tiết</button></td>' +
                 '</tr>';
               }).join("") +
             '</tbody></table></div>' :
@@ -1053,6 +1103,7 @@ const DASHBOARD_HTML = `<!doctype html>
                 let nodeCls = "note";
                 let icon = "ℹ️";
                 if (e.type === "spec_confirmed") { nodeCls = "spec"; icon = "📝"; }
+                else if (e.type === "checklist_updated") { nodeCls = "spec"; icon = "☑️"; }
                 else if (e.type === "test_passed") { nodeCls = "test"; icon = "🧪"; }
                 else if (e.type === "test_blocked") { nodeCls = "blocked"; icon = "⚠️"; }
                 else if (e.type === "code_shipped") { nodeCls = "ship"; icon = "🚀"; }
@@ -1067,7 +1118,7 @@ const DASHBOARD_HTML = `<!doctype html>
                     '</div>' +
                     '<div style="display:flex;gap:6px;align-items:center;">' +
                       '<span class="sub nowrap"><code>' + esc(formatTime(e.ts)) + '</code></span>' +
-                      '<button onclick="openDrawer(\\'Event: ' + esc(e.type) + '\\', \\'' + esc(e.summary) + '\\', ' + esc(JSON.stringify(e.payload)) + ')">Payload</button>' +
+                      '<button onclick="openDrawer(' + escJs('Event: ' + e.type) + ', ' + escJs(e.summary) + ', ' + esc(JSON.stringify(e.payload ?? {})) + ')">Payload</button>' +
                     '</div>' +
                   '</div>' +
                 '</div>';
@@ -1099,19 +1150,19 @@ const DASHBOARD_HTML = `<!doctype html>
       if (l.details_json) {
         try {
           const parsed = JSON.parse(l.details_json);
-          detailsBtn = '<button onclick="openDrawer(\\'Activity Details: ' + esc(l.action) + '\\', \\'' + esc(l.summary) + '\\', ' + esc(JSON.stringify(parsed)) + ')">Chi tiết</button>';
+          detailsBtn = '<button onclick="openDrawer(' + escJs('Activity Details: ' + l.action) + ', ' + escJs(l.summary) + ', ' + esc(JSON.stringify(parsed)) + ')">Chi tiết</button>';
         } catch {
-          detailsBtn = '<button onclick="openDrawer(\\'Activity Details\\', \\'\\', ' + esc(JSON.stringify(l.details_json)) + ')">Chi tiết</button>';
+          detailsBtn = '<button onclick="openDrawer(' + escJs('Activity Details') + ', ' + escJs('') + ', ' + esc(JSON.stringify(l.details_json)) + ')">Chi tiết</button>';
         }
       }
 
       // Avoid repeating action inside summary if summary starts with action
       let cleanSummary = l.summary || "";
       if (l.commit_hash && cleanSummary.startsWith(l.commit_hash.slice(0, 7))) {
-        cleanSummary = cleanSummary.replace(new RegExp('^' + l.commit_hash.slice(0, 7) + '\\s*—?\\s*'), '');
+        cleanSummary = cleanSummary.replace(new RegExp('^' + escRegExp(l.commit_hash.slice(0, 7)) + '\\s*—?\\s*'), '');
       }
       if (cleanSummary.startsWith(l.source + '.' + l.action) || cleanSummary.startsWith(l.action)) {
-        cleanSummary = cleanSummary.replace(new RegExp('^(' + l.source + '\\.)?' + l.action + '(\\s*\\(\\d+ms\\))?\\s*:?\\s*'), '');
+        cleanSummary = cleanSummary.replace(new RegExp('^(' + escRegExp(l.source) + '\\.)?' + escRegExp(l.action) + '(\\s*\\(\\d+ms\\))?\\s*:?\\s*'), '');
         if (!cleanSummary) cleanSummary = "Executed " + l.action;
       }
 
@@ -1186,8 +1237,11 @@ const DASHBOARD_HTML = `<!doctype html>
         if (!monitorLive || activeTab !== "monitor") return;
         try {
           const log = JSON.parse(ev.data);
+          const wsVal = document.getElementById("wsFilter")?.value || "";
+          if (wsVal && log.workspace_slug !== wsVal) return;
           if (monitorSource && log.source !== monitorSource) return;
           if (monitorStatus && log.status !== monitorStatus) return;
+          if (monitorQuery && !JSON.stringify(log).toLowerCase().includes(monitorQuery.toLowerCase())) return;
           const body = document.getElementById("monitorBody");
           if (body) {
             body.insertAdjacentHTML("afterbegin", renderLogRow(log));
@@ -1221,7 +1275,7 @@ const DASHBOARD_HTML = `<!doctype html>
       const rows = data.rows || [];
       const cols = rows.length ? Object.keys(rows[0]) : [];
       const btns = Object.keys(tableCounts).map(t =>
-        '<button onclick="renderTablesTab(\\'' + esc(t) + '\\')" style="' + (t === tableName ? 'border-color:var(--accent);background:var(--panel-3);' : '') + '">' + esc(t) + ' (' + tableCounts[t] + ')</button>'
+        '<button onclick="renderTablesTab(' + escJs(t) + ')" style="' + (t === tableName ? 'border-color:var(--accent);background:var(--panel-3);' : '') + '">' + esc(t) + ' (' + tableCounts[t] + ')</button>'
       ).join(" ");
       root.innerHTML = '<div class="card"><h2>Raw SQLite Tables</h2><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">' + btns + '</div>' +
         (rows.length ? '<div style="overflow-x:auto;"><table><thead><tr>' + cols.map(c => '<th>' + esc(c) + '</th>').join("") + '</tr></thead><tbody>' +
@@ -1335,7 +1389,8 @@ export function registerHandoffViewer(
       const source = req.query.source ? String(req.query.source) : undefined;
       const status = req.query.status ? String(req.query.status) : undefined;
       const q = req.query.q ? String(req.query.q) : undefined;
-      const limit = req.query.limit ? Number(req.query.limit) : 150;
+      const parsedLimit = req.query.limit ? Number(req.query.limit) : 150;
+      const limit = Number.isFinite(parsedLimit) ? parsedLimit : 150;
       const logs = store.listActivityLogs({ workspace_slug, source, status, q, limit });
       res.json({ logs });
     } catch (error) {

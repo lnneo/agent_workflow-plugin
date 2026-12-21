@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   base_branch TEXT,
   base_commit TEXT,
   spec_json TEXT,
+  detailed_spec_md TEXT,
+  checklist_json TEXT,
   handoff_json TEXT,
   fix_attempts INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,

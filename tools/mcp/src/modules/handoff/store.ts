@@ -16,6 +16,7 @@ import type {
   ActivityLogRecord,
   ActivityStatus,
   BranchHistoryView,
+  ChecklistItem,
   CommitRecord,
   DeployStatus,
   DeploymentRecord,
@@ -154,7 +155,11 @@ export class HandoffStore {
     }
 
     const sql = `SELECT * FROM activity_logs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ts DESC LIMIT ?`;
-    params.push(Math.min(Math.max(filters?.limit ?? 150, 1), 500));
+    const rawLimit = Number(filters?.limit);
+    const safeLimit = Number.isFinite(rawLimit)
+      ? Math.min(Math.max(Math.trunc(rawLimit), 1), 500)
+      : 150;
+    params.push(safeLimit);
     return this.db.prepare(sql).all(...params) as ActivityLogRecord[];
   }
 
@@ -538,6 +543,7 @@ export class HandoffStore {
     payload?: unknown;
     ts?: string;
     task_status?: TaskStatus;
+    skip_status_sync?: boolean;
   }): EventView {
     const workspace = this.getWorkspaceBySlug(input.workspace_slug);
     const project = this.getProjectBySlug(
@@ -579,7 +585,7 @@ export class HandoffStore {
       }
     }
 
-    if (input.type === "code_shipped") {
+    if (!input.skip_status_sync && input.type === "code_shipped") {
       this.db
         .prepare(
           `UPDATE tasks SET status = 'shipped_local', updated_at = ? WHERE id = ?`
@@ -587,7 +593,7 @@ export class HandoffStore {
         .run(createdAt, task.id);
     }
 
-    if (input.type === "test_blocked") {
+    if (!input.skip_status_sync && input.type === "test_blocked") {
       this.db
         .prepare(
           `UPDATE tasks SET status = 'blocked', updated_at = ? WHERE id = ?`
@@ -727,54 +733,156 @@ export class HandoffStore {
     target_branch?: string;
     base_branch?: string;
     spec: SpecContract;
+    detailed_spec_md?: string;
+    checklist?: ChecklistItem[];
     related_projects?: string[];
   }): { task: Task; event: EventView } {
-    const task = this.upsertTask({
-      workspace_slug: input.workspace_slug,
-      project_slug: input.project_slug,
-      slug: input.task_slug,
-      title: input.title,
-      status: "in_progress"
+    const run = this.db.transaction(() => {
+      const existingTask = this.db
+        .prepare(`SELECT status FROM tasks WHERE workspace_id = (SELECT id FROM workspaces WHERE slug = ?) AND slug = ?`)
+        .get(input.workspace_slug, input.task_slug) as { status: TaskStatus } | undefined;
+      const nextStatus: TaskStatus =
+        !existingTask || existingTask.status === "open"
+          ? "in_progress"
+          : existingTask.status;
+
+      const task = this.upsertTask({
+        workspace_slug: input.workspace_slug,
+        project_slug: input.project_slug,
+        slug: input.task_slug,
+        title: input.title,
+        status: nextStatus
+      });
+      const ts = nowIso();
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET target_branch = COALESCE(?, target_branch),
+               base_branch = COALESCE(?, base_branch),
+               spec_json = ?,
+               detailed_spec_md = COALESCE(?, detailed_spec_md),
+               checklist_json = COALESCE(?, checklist_json),
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.target_branch ?? null,
+          input.base_branch ?? null,
+          JSON.stringify(input.spec),
+          input.detailed_spec_md ?? null,
+          input.checklist ? JSON.stringify(input.checklist) : null,
+          ts,
+          task.id
+        );
+
+      for (const relSlug of input.related_projects ?? []) {
+        if (relSlug === input.project_slug) continue;
+        const relProj = this.getProjectBySlug(input.workspace_slug, relSlug);
+        this.linkTaskProject(task.id, relProj.id, "related");
+      }
+
+      const event = this.appendEvent({
+        workspace_slug: input.workspace_slug,
+        project_slug: input.project_slug,
+        task_slug: input.task_slug,
+        type: "spec_confirmed",
+        summary: `Confirmed Executable Spec for ${input.task_slug}: ${input.spec.objective}`,
+        payload: {
+          target_branch: input.target_branch,
+          base_branch: input.base_branch,
+          related_projects: input.related_projects ?? [],
+          spec: input.spec,
+          has_detailed_spec_md: Boolean(input.detailed_spec_md),
+          checklist_count: input.checklist?.length ?? 0
+        }
+      });
+
+      return { task: this.getTaskById(task.id), event };
     });
+
+    return run();
+  }
+
+  updateChecklist(input: {
+    workspace_slug: string;
+    project_slug: string;
+    task_slug: string;
+    items?: Array<Omit<ChecklistItem, "title"> & { title?: string }>;
+    replace?: boolean;
+    detailed_spec_md?: string;
+    append_spec_note?: string;
+    summary?: string;
+  }): { task: Task; checklist: ChecklistItem[]; event: EventView } {
+    const task = this.getTask(input.workspace_slug, input.task_slug);
+    let currentChecklist: ChecklistItem[] = [];
+    if (!input.replace && task.checklist_json) {
+      try {
+        const parsed = JSON.parse(task.checklist_json);
+        if (Array.isArray(parsed)) currentChecklist = parsed as ChecklistItem[];
+      } catch {
+        currentChecklist = [];
+      }
+    }
+
+    const merged = [...currentChecklist];
+    const indexById = new Map<string, number>();
+    merged.forEach((item, idx) => indexById.set(item.id, idx));
+
+    for (const incoming of input.items ?? []) {
+      const existingIdx = indexById.get(incoming.id);
+      if (existingIdx !== undefined) {
+        merged[existingIdx] = {
+          ...merged[existingIdx],
+          ...incoming,
+          title: incoming.title ?? merged[existingIdx].title
+        };
+      } else {
+        if (!incoming.title) {
+          throw new Error(
+            `Checklist item '${incoming.id}' does not exist; title is required when adding a new item.`
+          );
+        }
+        indexById.set(incoming.id, merged.length);
+        merged.push({ ...incoming, title: incoming.title });
+      }
+    }
+
+    let nextDetailedSpec = input.detailed_spec_md ?? task.detailed_spec_md;
+    if (input.append_spec_note && input.append_spec_note.trim().length > 0) {
+      const base = nextDetailedSpec ? `${nextDetailedSpec.trimEnd()}\n\n` : "";
+      nextDetailedSpec = `${base}${input.append_spec_note.trim()}`;
+    }
+
     const ts = nowIso();
     this.db
       .prepare(
         `UPDATE tasks
-         SET target_branch = COALESCE(?, target_branch),
-             base_branch = COALESCE(?, base_branch),
-             spec_json = ?,
+         SET checklist_json = ?,
+             detailed_spec_md = ?,
              updated_at = ?
          WHERE id = ?`
       )
-      .run(
-        input.target_branch ?? null,
-        input.base_branch ?? null,
-        JSON.stringify(input.spec),
-        ts,
-        task.id
-      );
+      .run(JSON.stringify(merged), nextDetailedSpec ?? null, ts, task.id);
 
-    for (const relSlug of input.related_projects ?? []) {
-      if (relSlug === input.project_slug) continue;
-      const relProj = this.getProjectBySlug(input.workspace_slug, relSlug);
-      this.linkTaskProject(task.id, relProj.id, "related");
-    }
-
+    const doneCount = merged.filter((i) => i.status === "done").length;
     const event = this.appendEvent({
       workspace_slug: input.workspace_slug,
       project_slug: input.project_slug,
       task_slug: input.task_slug,
-      type: "spec_confirmed",
-      summary: `Confirmed Executable Spec for ${input.task_slug}: ${input.spec.objective}`,
+      type: "checklist_updated",
+      summary:
+        input.summary ??
+        `Updated checklist for ${input.task_slug} (${doneCount}/${merged.length} done)`,
       payload: {
-        target_branch: input.target_branch,
-        base_branch: input.base_branch,
-        related_projects: input.related_projects ?? [],
-        spec: input.spec
+        updated_items: input.items ?? [],
+        replace: Boolean(input.replace),
+        appended_spec_note: Boolean(input.append_spec_note),
+        done_count: doneCount,
+        total_count: merged.length
       }
     });
 
-    return { task: this.getTaskById(task.id), event };
+    return { task: this.getTaskById(task.id), checklist: merged, event };
   }
 
   recordVerification(input: {
@@ -809,6 +917,7 @@ export class HandoffStore {
       task_slug: input.task_slug,
       type: input.passed ? "test_passed" : "test_blocked",
       summary: input.summary,
+      skip_status_sync: true,
       payload: {
         verify_type: input.verify_type,
         passed: input.passed,
@@ -974,6 +1083,7 @@ export class HandoffStore {
           task_slug: input.task_slug,
           type: "code_shipped",
           summary: `${input.commit_hash.slice(0, 7)} ${input.subject}`,
+          skip_status_sync: !input.mark_shipped,
           payload: {
             commit_hash: input.commit_hash,
             branch: input.branch,
@@ -1190,6 +1300,9 @@ export class HandoffStore {
         branch: string;
         subject: string;
         ai_change?: string;
+        ai_pick_notes?: string;
+        depends_on?: string;
+        tests_run?: string;
         files_changed?: string[];
         committed_at?: string;
       }>;
@@ -1240,7 +1353,27 @@ export class HandoffStore {
         let task: Task;
         if (existing && existing.primary_project_id !== primaryProj.id) {
           this.linkTaskProject(existing.id, primaryProj.id, "related");
-          task = existing;
+          this.db
+            .prepare(
+              `UPDATE tasks
+               SET title = COALESCE(?, title),
+                   status = COALESCE(?, status),
+                   target_branch = COALESCE(?, target_branch),
+                   base_branch = COALESCE(?, base_branch),
+                   base_commit = COALESCE(?, base_commit),
+                   updated_at = ?
+               WHERE id = ?`
+            )
+            .run(
+              t.title ?? null,
+              t.status ?? null,
+              t.target_branch ?? null,
+              t.base_branch ?? null,
+              t.base_commit ?? null,
+              nowIso(),
+              existing.id
+            );
+          task = this.getTaskById(existing.id);
         } else {
           task = this.upsertTask({
             workspace_slug: ws.slug,
@@ -1271,8 +1404,12 @@ export class HandoffStore {
             branch: c.branch,
             subject: c.subject,
             ai_change: c.ai_change,
+            ai_pick_notes: c.ai_pick_notes,
+            depends_on: c.depends_on,
+            tests_run: c.tests_run,
             files_changed: c.files_changed,
-            committed_at: c.committed_at
+            committed_at: c.committed_at,
+            mark_shipped: t.status === "shipped_local"
           });
           commitsSynced++;
         }
