@@ -1,7 +1,7 @@
 {
   "name": "agent-workflow-plugin",
-  "version": "2.0.0",
-  "description": "Developer-driven 2-stage engineering workflow (/spec and /build) with Workspace Manifest (.md), /handoff-sync, unified HTTP MCP (pg, redis, handoff), and Live Activity Monitor (/viewer).",
+  "version": "2.1.0",
+  "description": "Developer-driven 4-command workflow (/init, /spec, /build, /handoff-sync) with 10 focused skills, Suggested Command Confirmation, Backlog & Playwright discipline, unified HTTP MCP, and Live Activity Monitor (/viewer).",
   "skills": "./skills/",
   "commands": "./commands/",
   "rules": "./rules/AGENTS.md",
